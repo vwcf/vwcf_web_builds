@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  schedule:
+    # Runs 1 hour before vwcf/vwcf's weekly upstream sync workflow
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Web vault tag from vaultwarden/vw_web_builds (defaults to latest bw_web_builds release)
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Determine target tag
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag=$(gh api repos/dani-garcia/bw_web_builds/releases/latest --jq .tag_name)
+          fi
+          case "$tag" in
+            v*) ;;
+            *) tag="v$tag" ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip if release already exists (scheduled run)
+        if: github.event_name == 'schedule' && steps.target.outputs.exists == 'true'
+        run: echo "Release ${{ steps.target.outputs.tag }} already exists; skipping."
+
+      - name: Checkout vaultwarden/vw_web_builds
+        if: github.event_name != 'schedule' || steps.target.outputs.exists != 'true'
+        run: |
+          git clone --depth 1 --branch "${{ steps.target.outputs.tag }}" \
+            https://github.com/vaultwarden/vw_web_builds.git web-vault
+
+      - name: Setup uv
+        if: github.event_name != 'schedule' || steps.target.outputs.exists != 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Rebrand for vwcf
+        if: github.event_name != 'schedule' || steps.target.outputs.exists != 'true'
+        run: uv run --no-project --with resvg-py --with pillow python scripts/rebrand.py web-vault
+
+      - name: Setup Node.js
+        if: github.event_name != 'schedule' || steps.target.outputs.exists != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web-vault/package-lock.json
+
+      - name: Install dependencies and build web vault
+        if: github.event_name != 'schedule' || steps.target.outputs.exists != 'true'
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          cd web-vault
+          npm ci
+          cd apps/web
+          npm run dist:oss:selfhost
+          printf '{"version":"%s"}' "${{ steps.target.outputs.version }}" > build/vw-version.json
+
+      - name: Package release archive
+        if: github.event_name != 'schedule' || steps.target.outputs.exists != 'true'
+        run: |
+          mkdir -p builds
+          tag="${{ steps.target.outputs.tag }}"
+          mv web-vault/apps/web/build web-vault/apps/web/web-vault
+          tar -czf "builds/vwcf_web_${tag}.tar.gz" -C web-vault/apps/web --owner=0 --group=0 web-vault
+          (cd builds && sha256sum "vwcf_web_${tag}.tar.gz" > sha256sums.txt)
+          cat builds/sha256sums.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'schedule' || steps.target.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.target.outputs.tag }}"
+          archive="builds/vwcf_web_${tag}.tar.gz"
+          sums="builds/sha256sums.txt"
+          if [ "${{ steps.target.outputs.exists }}" = "true" ]; then
+            gh release upload "$tag" "$archive" "$sums" --clobber
+          else
+            gh release create "$tag" "$archive" "$sums" \
+              --title "vwcf Web Vault $tag" \
+              --notes "Bitwarden web vault $tag (from \`vaultwarden/vw_web_builds@$tag\`) rebranded for vwcf."
+          fi
