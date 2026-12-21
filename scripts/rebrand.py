@@ -8,6 +8,7 @@ disables Bitwarden onboarding / getting-started interstitials and checklists.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import io
 import json
 import re
@@ -166,6 +167,22 @@ def replace_exact(path: Path, replacements: list[tuple[str, str]]) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
+def replace_regex(
+    path: Path,
+    pattern: str,
+    replacement: str | Callable[[re.Match[str]], str],
+    *,
+    flags: int = 0,
+) -> None:
+    if not path.exists():
+        raise FileNotFoundError(f"Expected upstream file missing: {path}")
+    text = path.read_text(encoding="utf-8")
+    new_text, count = re.subn(pattern, replacement, text, flags=flags)
+    if count != 1:
+        raise RuntimeError(f"Expected 1 match for pattern in {path}, found {count}:\n{pattern}")
+    path.write_text(new_text, encoding="utf-8", newline="\n")
+
+
 def rebrand_images(vault: Path, square_paths: list[str], wide_paths: list[str]) -> None:
     web_src = vault / "apps" / "web" / "src"
     images = web_src / "images"
@@ -283,11 +300,13 @@ def rebrand_images(vault: Path, square_paths: list[str], wide_paths: list[str]) 
             newline="\n",
         )
 
-    (svgs_dir / "secrets-manager-alt.ts").write_text(
-        f'import {{ svg }} from "../svg";\n\nexport const SecretsManagerAlt = svg`\n{nav_svg}`;\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    secrets_manager_alt = svgs_dir / "secrets-manager-alt.ts"
+    if secrets_manager_alt.exists():
+        secrets_manager_alt.write_text(
+            f'import {{ svg }} from "../svg";\n\nexport const SecretsManagerAlt = svg`\n{nav_svg}`;\n',
+            encoding="utf-8",
+            newline="\n",
+        )
 
 
 def rebrand_locales(vault: Path) -> None:
@@ -478,45 +497,29 @@ def rebrand_ui(vault: Path) -> None:
     )
 
     # 3. Disable Bitwarden welcome dialog, "new look" dialog, extension prompt, and upgrade upsell modals.
-    replace_exact(
+    replace_regex(
         vault / "apps/web/src/app/vault/services/web-vault-prompt.service.ts",
-        [
-            (
-                "    const serverSettings = await firstValueFrom(this.configService.serverSettings$);\n"
-                "    if (serverSettings?.suppressOnboardingInterstitials) {\n"
-                "      return;\n"
-                "    }",
-                "    // Onboarding interstitials (welcome dialog, tour, extension prompt, upgrade upsell) are disabled in vwcf.\n"
-                "    return;",
-            )
-        ],
+        r"    const serverSettings = await firstValueFrom\(this\.configService\.serverSettings\$\);\n"
+        r"    if \(serverSettings\?\.suppressOnboardingInterstitials\) \{\n"
+        r"(?:      [^\n]+\n)*?"
+        r"      return;\n"
+        r"    \}",
+        "    // Onboarding interstitials (welcome dialog, tour, extension prompt, upgrade upsell) are disabled in vwcf.\n"
+        "    return;",
     )
 
     # 4. Hide the Bitwarden product switcher button when only one product (Password Manager) is active.
-    replace_exact(
+    replace_regex(
         vault / "apps/web/src/app/layouts/product-switcher/product-switcher.component.html",
-        [
-            (
-                '<button\n'
-                '  type="button"\n'
-                '  bitIconButton="bwi-grid"\n'
-                '  [bitMenuTriggerFor]="content?.menu"\n'
-                '  [buttonType]="buttonType"\n'
-                '  [label]="\'switchProducts\' | i18n"\n'
-                '  *ngIf="products$ | async"\n'
-                '></button>',
-                '<ng-container *ngIf="products$ | async as products">\n'
-                '  <button\n'
-                '    *ngIf="products.bento.length > 1"\n'
-                '    type="button"\n'
-                '    bitIconButton="bwi-grid"\n'
-                '    [bitMenuTriggerFor]="content?.menu"\n'
-                '    [buttonType]="buttonType"\n'
-                '    [label]="\'switchProducts\' | i18n"\n'
-                '  ></button>\n'
-                '</ng-container>',
-            )
-        ],
+        r'<button\n((?:  [^\n]+\n)+?)  \*ngIf="products\$ \| async"\n></button>',
+        lambda m: (
+            '<ng-container *ngIf="products$ | async as products">\n'
+            '  <button\n'
+            '    *ngIf="products.bento.length > 1"\n'
+            + "".join(f"  {line}\n" for line in m.group(1).splitlines())
+            + '  ></button>\n'
+            '</ng-container>'
+        ),
     )
 
     # 5. Tighten default sidebar width and logo sizing to fit the V W C F wordmark cleanly.
